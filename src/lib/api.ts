@@ -919,7 +919,7 @@ export async function exportProfitRows(): Promise<{ rows: ProfitRow[]; month: st
   const orders = await fetchAllRows((from, to) =>
     supabase
       .from('orders')
-      .select('closed_at, order_items(quantity, unit_price, products(name, cost_price))')
+      .select('id, closed_at, order_items(quantity, unit_price, products(name, cost_price)), sales!inner(id)')
       .eq('status', 'closed')
       .gte('closed_at', startOfMonth.toISOString())
       .order('id', { ascending: true })

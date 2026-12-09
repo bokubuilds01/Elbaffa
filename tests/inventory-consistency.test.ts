@@ -55,6 +55,12 @@ test('order sync retries transient failures without reverting local quantities',
   assert.ok(!/loadOrder\(\)/.test(body), 'a failed sync must not reload and silently undo the edit');
 });
 
+test('profit Excel export keeps invoice numbers and skips orphan orders', () => {
+  const body = sliceBetween(api, 'export async function exportProfitRows', 'export async function listUsers');
+  assert.match(body, /select\('id, closed_at, order_items\([\s\S]*sales!inner\(id\)'\)/, 'export must select the order id and require a live sale');
+  assert.match(body, /invoiceByOrder\.get\(order\.id\)/, 'invoice numbers must resolve from the real sale');
+});
+
 test('migration 019 cleans orphan orders when invoices are deleted', () => {
   for (const name of ['delete_sale', 'admin_delete_sales']) {
     const body = functionBody(name);
