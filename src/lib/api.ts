@@ -501,7 +501,8 @@ export async function listProducts(search?: string): Promise<Product[]> {
   if (search) {
     query = query.or(`name.ilike.%${search}%,barcode.ilike.%${search}%`);
   }
-  const { data } = await query;
+  const { data, error } = await query;
+  if (error) throw new Error(error.message);
   return (data ?? []).map((p) => ({
     id: p.id,
     name: p.name,
@@ -584,7 +585,12 @@ export async function deleteProduct(id: number): Promise<void> {
 // Inventory
 // ============================================================
 export async function listInventory(): Promise<InventoryRow[]> {
-  const { data } = await supabase.from('products').select('id, name, barcode, stock, selling_price, low_stock_limit').order('name');
+  const { data, error } = await supabase
+    .from('products')
+    .select('id, name, barcode, stock, selling_price, low_stock_limit')
+    .is('deleted_at', null)
+    .order('name');
+  if (error) throw new Error(error.message);
   return (data ?? []).map((p) => ({
     productId: p.id,
     name: p.name,
@@ -669,12 +675,12 @@ export async function getDashboard(): Promise<Dashboard> {
   const [shiftRes, salesRes, productsRes, rooms, closedOrders] = await Promise.all([
     supabase.rpc('current_shift_summary'),
     supabase.from('sales').select('total, created_at, room_id').gte('created_at', monthStart.toISOString()),
-    supabase.from('products').select('stock, low_stock_limit'),
+    supabase.from('products').select('stock, low_stock_limit').is('deleted_at', null),
     listRooms(),
     fetchAllRows((from, to) =>
       supabase
         .from('orders')
-        .select('created_at, closed_at, order_items(quantity, unit_price, products(cost_price))')
+        .select('created_at, closed_at, order_items(quantity, unit_price, products(cost_price)), sales!inner(id)')
         .eq('status', 'closed')
         .gte('closed_at', monthStart.toISOString())
         .order('id', { ascending: true })
@@ -729,7 +735,7 @@ export async function getReports(): Promise<Reports> {
     fetchAllRows((from, to) =>
       supabase
         .from('orders')
-        .select('closed_at, order_items(quantity, unit_price, products(name, cost_price))')
+        .select('closed_at, order_items(quantity, unit_price, products(name, cost_price)), sales!inner(id)')
         .eq('status', 'closed')
         .gte('closed_at', startOfMonth.toISOString())
         .order('id', { ascending: true })

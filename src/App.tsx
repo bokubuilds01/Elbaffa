@@ -98,6 +98,7 @@ import {
   type Sale,
   type ShiftHandover,
   type UserProfile,
+  type InventoryRow,
 } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { ErrorBoundary } from '@/components/error-boundary';
@@ -1135,7 +1136,10 @@ function RoomPage() {
   const syncNow = () => {
     const prev = syncChainRef.current ?? Promise.resolve();
     const run = prev.catch(() => {}).then(() => sendSync());
-    syncChainRef.current = run.then(() => { syncChainRef.current = null; });
+    syncChainRef.current = run.then(
+      () => { syncChainRef.current = null; },
+      () => { syncChainRef.current = null; },
+    );
     return run;
   };
 
@@ -1162,12 +1166,24 @@ function RoomPage() {
   };
 
   const safeSyncNow = async () => {
-    try {
-      await syncNow();
-    } catch (err) {
-      console.error('Failed to sync order:', err);
-      await loadOrder();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await syncNow();
+        return;
+      } catch (err) {
+        console.error(`Failed to sync order (attempt ${attempt + 1}):`, err);
+        if (attempt < 2) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 350 * (attempt + 1)));
+        }
+      }
     }
+    // Keep the local quantities instead of reloading the server snapshot:
+    // reloading here would silently undo the edit the user just made.
+    toast({
+      type: 'error',
+      title: 'تعذّر حفظ التعديل',
+      description: 'لم يصل التعديل للسيرفر. راجع الاتصال ثم عدّل الكمية مرة أخرى.',
+    });
   };
 
   const scheduleSync = () => {
@@ -1192,6 +1208,7 @@ function RoomPage() {
       }
     } catch (err) {
       console.error('Failed to load room:', err);
+      toast({ type: 'error', title: 'تعذّر تحميل الغرفة', description: 'راجع الاتصال ثم أعد المحاولة.' });
     }
     setLoading(false);
   }, [roomId]);
@@ -1202,7 +1219,10 @@ function RoomPage() {
     apiListProducts().then((list) => {
       setProducts(list);
       checkLowStock(list, toast);
-    }).catch(() => {});
+    }).catch((err) => {
+      console.error('Failed to load products:', err);
+      toast({ type: 'error', title: 'تعذّر تحميل المنتجات', description: 'لن تظهر الأصناف حتى يتم التحميل.' });
+    });
   }, []);
 
   const visibleProducts = products.filter((p) =>
@@ -1773,10 +1793,14 @@ function ProductsPage() {
 
   const load = useCallback(async () => {
     setLoading(true);
-    const data = await apiListProducts();
-    setProducts(data);
-    setLoading(false);
-  }, []);
+    try {
+      setProducts(await apiListProducts());
+    } catch (err: any) {
+      toast({ type: 'error', title: 'تعذّر تحميل المنتجات', description: err.message || 'حدث خطأ أثناء القراءة' });
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -2030,22 +2054,110 @@ function ProductsPage() {
 // Inventory Page
 // ============================================================
 
-function InventoryPage() {
-  const [rows, setRows] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+type InventoryDraft = { stock: string; sellingPrice: string; lowStockLimit: string };
 
-  useEffect(() => {
-    apiListInventory().then(setRows).finally(() => setLoading(false));
-  }, []);
+function InventoryPage() {
+  const { isAdmin } = useAuth();
+  const { toast } = useToast();
+  const [rows, setRows] = useState<InventoryRow[]>([]);
+  const [drafts, setDrafts] = useState<Record<number, InventoryDraft>>({});
+  const [loading, setLoading] = useState(true);
+  const [savingId, setSavingId] = useState<number | null>(null);
+  const [lowOnly, setLowOnly] = useState(false);
+
+  const seed = (list: InventoryRow[]) => {
+    const next: Record<number, InventoryDraft> = {};
+    for (const row of list) {
+      next[row.productId] = {
+        stock: String(row.stock),
+        sellingPrice: String(row.sellingPrice),
+        lowStockLimit: String(row.lowStockLimit),
+      };
+    }
+    setDrafts(next);
+    setRows(list);
+  };
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      seed(await apiListInventory());
+    } catch (err: any) {
+      toast({ type: 'error', title: 'تعذّر تحميل المخزون', description: err.message || 'حدث خطأ أثناء القراءة' });
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  const setField = (id: number, field: keyof InventoryDraft, value: string) => {
+    setDrafts((prev) => ({ ...prev, [id]: { ...prev[id], [field]: value } }));
+  };
+
+  const rowDirty = (row: InventoryRow) => {
+    const d = drafts[row.productId];
+    if (!d) return false;
+    return Number(d.stock) !== row.stock
+      || Number(d.sellingPrice) !== row.sellingPrice
+      || Number(d.lowStockLimit) !== row.lowStockLimit;
+  };
+
+  const saveRow = async (row: InventoryRow) => {
+    const d = drafts[row.productId];
+    if (!d) return;
+    const stock = Number(d.stock);
+    const sellingPrice = Number(d.sellingPrice);
+    const lowStockLimit = Number(d.lowStockLimit);
+    if (!Number.isInteger(stock) || stock < 0) {
+      toast({ type: 'error', title: 'كمية غير صحيحة', description: 'أدخل عدداً صحيحاً صفراً أو أكبر.' });
+      return;
+    }
+    if (!Number.isFinite(sellingPrice) || sellingPrice <= 0) {
+      toast({ type: 'error', title: 'سعر غير صحيح', description: 'سعر البيع يجب أن يكون أكبر من صفر.' });
+      return;
+    }
+    if (!Number.isInteger(lowStockLimit) || lowStockLimit < 0) {
+      toast({ type: 'error', title: 'حد تنبيه غير صحيح', description: 'أدخل عدداً صحيحاً صفراً أو أكبر.' });
+      return;
+    }
+
+    setSavingId(row.productId);
+    try {
+      const updated = await apiUpdateProduct(row.productId, { stock, sellingPrice, lowStockLimit });
+      const nextRow: InventoryRow = {
+        ...row,
+        stock: updated.stock,
+        sellingPrice: updated.sellingPrice,
+        lowStockLimit: updated.lowStockLimit,
+        status: updated.stock === 0 ? 'out' : updated.stock <= updated.lowStockLimit ? 'low' : 'good',
+      };
+      setRows((prev) => prev.map((r) => (r.productId === row.productId ? nextRow : r)));
+      setDrafts((prev) => ({
+        ...prev,
+        [row.productId]: {
+          stock: String(updated.stock),
+          sellingPrice: String(updated.sellingPrice),
+          lowStockLimit: String(updated.lowStockLimit),
+        },
+      }));
+      toast({ type: 'success', title: 'تم حفظ التعديل', description: `${nextRow.name}: السعر والكمية محدّثان.` });
+    } catch (err: any) {
+      toast({ type: 'error', title: 'تعذّر الحفظ', description: err.message || 'لم يتم حفظ التعديل، حاول مرة أخرى.' });
+    } finally {
+      setSavingId(null);
+    }
+  };
 
   const low = rows.filter((item) => item.status !== 'good');
+  const visible = lowOnly ? low : rows;
 
   return (
     <>
       <PageTitle
         eyebrow="المخزون / الحالة الحية"
         title="مراقبة المخزون"
-        detail="اعرف ما يحتاجه الرف قبل أن يطلبه العميل."
+        detail="عدّل سعر البيع والكمية وحد التنبيه مباشرة ثم احفظ."
       />
       <div className="mb-6 grid gap-3 sm:grid-cols-3">
         <StatCard
@@ -2068,45 +2180,112 @@ function InventoryPage() {
         />
       </div>
       <div className="overflow-hidden rounded-xl border border-card-border bg-card">
-        <div className="flex items-center justify-between border-b border-border px-5 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
           <div>
             <h2 className="text-sm font-extrabold">حالة الأصناف</h2>
-            <p className="mt-1 text-[10px] text-muted-foreground">آخر تحديث منذ لحظات</p>
+            <p className="mt-1 text-[10px] text-muted-foreground">عدّل القيم ثم اضغط حفظ لكل صنف</p>
           </div>
-          <Badge tone={low.length ? 'warning' : 'success'}>
-            {low.length ? `${low.length} تنبيهات` : 'كل شيء مستقر'}
-          </Badge>
+          <div className="flex items-center gap-2">
+            <Button variant={lowOnly ? 'primary' : 'soft'} onClick={() => setLowOnly((value) => !value)} data-testid="button-inventory-low-filter">
+              المنخفض فقط ({integer.format(low.length)})
+            </Button>
+            <Button variant="soft" onClick={() => void load()} disabled={loading} data-testid="button-refresh-inventory">
+              <RefreshCw size={14} /> تحديث
+            </Button>
+          </div>
         </div>
         {loading ? (
           <div className="space-y-3 p-5">
             {Array.from({ length: 5 }).map((_, i) => <Skeleton className="h-12" key={i} />)}
           </div>
+        ) : visible.length === 0 ? (
+          <div className="p-4">
+            <EmptyState
+              title={lowOnly ? 'لا توجد أصناف منخفضة' : 'لا توجد أصناف'}
+              detail={lowOnly ? 'كل الأصناف فوق حد التنبيه.' : 'أضف منتجات من صفحة المنتجات لتظهر هنا.'}
+            />
+          </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[680px] text-right">
+            <table className="w-full min-w-[860px] text-right">
               <thead className="bg-secondary/60 text-[10px] text-muted-foreground">
                 <tr>
                   <th className="px-5 py-4">الصنف</th>
                   <th className="px-5 py-4">الباركود</th>
+                  <th className="px-5 py-4">سعر البيع</th>
                   <th className="px-5 py-4">الكمية</th>
-                  <th className="px-5 py-4">الحد الأدنى</th>
+                  <th className="px-5 py-4">حد التنبيه</th>
                   <th className="px-5 py-4">المؤشر</th>
+                  {isAdmin && <th className="px-5 py-4">إجراء</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/80">
-                {rows.map((row) => (
-                  <tr key={row.productId} className="text-xs">
-                    <td className="px-5 py-4 font-bold">{row.name}</td>
-                    <td className="px-5 py-4 font-mono-app text-[10px] text-muted-foreground">{row.barcode}</td>
-                    <td className="px-5 py-4 font-mono-app text-sm">{row.stock}</td>
-                    <td className="px-5 py-4 font-mono-app text-muted-foreground">{row.lowStockLimit}</td>
-                    <td className="px-5 py-4">
-                      <Badge tone={row.status === 'out' ? 'danger' : row.status === 'low' ? 'warning' : 'success'}>
-                        {row.status === 'out' ? 'نفد' : row.status === 'low' ? 'منخفض' : 'متوفر'}
-                      </Badge>
-                    </td>
-                  </tr>
-                ))}
+                {visible.map((row) => {
+                  const draft = drafts[row.productId];
+                  const saving = savingId === row.productId;
+                  return (
+                    <tr key={row.productId} className="text-xs" data-testid={`row-inventory-${row.productId}`}>
+                      <td className="px-5 py-4 font-bold">{row.name}</td>
+                      <td className="px-5 py-4 font-mono-app text-[10px] text-muted-foreground">{row.barcode}</td>
+                      <td className="px-5 py-4">
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          inputMode="decimal"
+                          aria-label={`سعر بيع ${row.name}`}
+                          value={draft?.sellingPrice ?? ''}
+                          onChange={(e) => setField(row.productId, 'sellingPrice', e.target.value)}
+                          className="h-9 w-24 rounded-lg border border-input bg-background px-2 font-mono-app text-xs outline-none focus:border-primary"
+                          data-testid={`input-inventory-price-${row.productId}`}
+                        />
+                      </td>
+                      <td className="px-5 py-4">
+                        <input
+                          type="number"
+                          min="0"
+                          step="1"
+                          inputMode="numeric"
+                          aria-label={`كمية ${row.name}`}
+                          value={draft?.stock ?? ''}
+                          onChange={(e) => setField(row.productId, 'stock', e.target.value)}
+                          className="h-9 w-20 rounded-lg border border-input bg-background px-2 font-mono-app text-xs outline-none focus:border-primary"
+                          data-testid={`input-inventory-stock-${row.productId}`}
+                        />
+                      </td>
+                      <td className="px-5 py-4">
+                        <input
+                          type="number"
+                          min="0"
+                          step="1"
+                          inputMode="numeric"
+                          aria-label={`حد تنبيه ${row.name}`}
+                          value={draft?.lowStockLimit ?? ''}
+                          onChange={(e) => setField(row.productId, 'lowStockLimit', e.target.value)}
+                          className="h-9 w-20 rounded-lg border border-input bg-background px-2 font-mono-app text-xs outline-none focus:border-primary"
+                          data-testid={`input-inventory-limit-${row.productId}`}
+                        />
+                      </td>
+                      <td className="px-5 py-4">
+                        <Badge tone={row.status === 'out' ? 'danger' : row.status === 'low' ? 'warning' : 'success'}>
+                          {row.status === 'out' ? 'نفد' : row.status === 'low' ? 'منخفض' : 'متوفر'}
+                        </Badge>
+                      </td>
+                      {isAdmin && (
+                        <td className="px-5 py-4">
+                          <Button
+                            variant="soft"
+                            disabled={!rowDirty(row) || saving}
+                            onClick={() => void saveRow(row)}
+                            data-testid={`button-save-inventory-${row.productId}`}
+                          >
+                            {saving ? 'جارٍ الحفظ...' : 'حفظ'}
+                          </Button>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
